@@ -72,7 +72,10 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     const limit=await one("INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN expires<? THEN 1 ELSE n+1 END, expires=CASE WHEN expires<? THEN excluded.expires ELSE expires END RETURNING n",await digest(ip),now+900000,now,now)
     if(!limit || limit.n>12)return fail(429)
     if(typeof b.ott!=="string" || !nacl.verify(decode(await digest(b.ott)),decode(await digest(ACCESS_CODE))))return fail(401)
-    const raw=random(32),token=b64(raw).replaceAll("+","-").replaceAll("/","_")
+    // Match Museum generateAuthToken and the Rust client's validate_auth_token.
+    // Seal and hash the same prefixed payload for returning and new accounts.
+    const raw=new Uint8Array([...new TextEncoder().encode("auth-token"),...random(32)])
+    const token=b64(raw).replaceAll("+","-").replaceAll("/","_")
     const key=await digest(token)
     // Read key state and issue the session atomically. Setting keys revokes other bootstrap tokens.
     const batch=await DB.batch<Row>([

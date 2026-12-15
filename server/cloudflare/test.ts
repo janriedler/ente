@@ -28,7 +28,15 @@ async function call(method:string,path:string,token="",data?:any,status=200,clie
 const login=(email:string)=>call("POST","/users/verify-email","",{email,ott:env.ACCESS_CODE})
 const owner="alice@example.test"
 await call("POST","/users/verify-email","",{email:owner,ott:"invalid"},401)
+// Keep in sync with server/pkg/controller/user/auth_payload_test.go.
+function checkLoginToken(token:string){
+  assert.match(token,/^[A-Za-z0-9_-]{56}$/)
+  const payload=Buffer.from(token,"base64url")
+  assert.equal(payload.length,42)
+  assert.equal(payload.subarray(0,10).toString(),"auth-token")
+}
 const first=await login(owner)
+checkLoginToken(first.token)
 const a=await login(owner),b=await login("bob@example.test")
 const keys=nacl.box.keyPair()
 const attr={publicKey:Buffer.from(keys.publicKey).toString("base64"),encryptedKey:"x",keyDecryptionNonce:"y",encryptedSecretKey:"z",secretKeyDecryptionNonce:"h",kekSalt:"s",memLimit:1,opsLimit:1}
@@ -41,7 +49,11 @@ const nonce=blake2b(Buffer.concat([epk,keys.publicKey]),undefined,24)
 const raw=nacl.box.open(seal.subarray(32),nonce,epk,keys.secretKey)
 assert(raw)
 const session=Buffer.from(raw).toString("base64").replaceAll("+","-").replaceAll("/","_")
+checkLoginToken(session)
+assert.notEqual(session,a.token)
 assert((await call("GET","/users/session-validity/v2",session)).hasSetKeys)
+assert((await call("GET","/users/session-validity/v2",a.token)).hasSetKeys)
+console.log("Passed: Ente token prefix and size, sealed re-login, parallel sessions")
 const wrap={encryptedKey:"key",keyDecryptionNonce:"nonce"}
 const {collection}=await call("POST","/collections",a.token,{...wrap,type:"album"})
 const cid=collection.id
