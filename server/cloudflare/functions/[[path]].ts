@@ -22,7 +22,7 @@ function seal(token:Uint8Array,key:string){
 export const onRequest:PagesFunction<Env>=async ({request,env})=>{
   let r:Response
   try { r=request.method==="OPTIONS"?new Response(null,{status:204}):await handle(request,env) }
-  catch(e){r=e instanceof Response?e:String(e).includes("quota exceeded")?json({error:"Storage full"},{status:507}):json({error:"Internal error"},{status:500})}
+  catch(e){r=e instanceof Response?e:json({error:"Internal error"},{status:500})}
   const out=new Response(r.body,r)
   out.headers.set("Access-Control-Allow-Origin","*")
   out.headers.set("Access-Control-Allow-Headers",request.headers.get("Access-Control-Request-Headers")||"*")
@@ -60,7 +60,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
       const u=await one("SELECT attrs,srp FROM users WHERE email=?",email)
       if(!u?.srp)return fail(404)
       const {memLimit,opsLimit,kekSalt}=JSON.parse(u.attrs)
-      return json({...JSON.parse(u.srp),memLimit,opsLimit,kekSalt,isEmailMFAEnabled:true})
+      return json({attributes:{...JSON.parse(u.srp),memLimit,opsLimit,kekSalt,isEmailMFAEnabled:true}})
     }
     const ip=req.headers.get("cf-connecting-ip")||"unknown"
     const limit=await one("INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=CASE WHEN expires<? THEN 1 ELSE n+1 END, expires=CASE WHEN expires<? THEN excluded.expires ELSE expires END RETURNING n",await digest(ip),now+900000,now,now)
@@ -91,8 +91,8 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     requireFields(a,"publicKey","encryptedKey","keyDecryptionNonce","encryptedSecretKey","secretKeyDecryptionNonce","kekSalt")
     if(!(a.memLimit>0 && a.opsLimit>0))return fail(400)
     seal(random(32),a.publicKey)
-    const [set]=await DB.batch([sql("UPDATE users SET attrs=? WHERE id=? AND attrs IS NULL",JSON.stringify(a),uid),
-      sql("DELETE FROM tokens WHERE uid=? AND hash<>? AND changes()=1",uid,session)])
+    const [,set]=await DB.batch([sql("DELETE FROM tokens WHERE uid=? AND hash<>? AND EXISTS(SELECT 1 FROM users WHERE id=? AND attrs IS NULL)",uid,session,uid),
+      sql("UPDATE users SET attrs=? WHERE id=? AND attrs IS NULL",JSON.stringify(a),uid)])
     return set.meta.changes?ok():fail(409)
   }
   if(!attrs)return fail(403)
@@ -110,7 +110,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     if(!(await sql("UPDATE users SET srp=? WHERE id=? AND srp IS NULL",proof.setup,uid).run()).meta.changes)return fail(409)
     return json({setupID:b.setupID,srpM2:proof.answer})
   }
-  const subscription={id:uid,userID:uid,productID:"free",storage:10737418240,expiryTime:4102444800000000,paymentProvider:"free",attributes:{},price:"0",period:"year",originalTransactionID:""}
+  const subscription={id:uid,userID:uid,productID:"free",storage:Number.MAX_SAFE_INTEGER,expiryTime:4102444800000000,paymentProvider:"free",attributes:{},price:"0",period:"year",originalTransactionID:""}
   if(route==="GET /billing/subscription")return json({subscription})
   if(route==="GET /users/details/v2"){
     const stats=await one("SELECT coalesce(sum(bytes),0) usage,count(*) fileCount FROM photos WHERE uid=?",uid)
@@ -128,6 +128,38 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
   }
 
   const since=Number(q.get("sinceTime")||0)
+  if(p.startsWith("/user-entity/")||p.startsWith("/authenticator/")){
+    const scope=p.split("/")[1],auth=scope==="authenticator",kind=auth?"totp":b.type??q.get("type")
+    const action=req.method+" "+p.slice(scope.length+1)
+    if(action!=="DELETE /entity" && (!kind||typeof kind!=="string"))return fail(400)
+    if(["GET /key","POST /key","POST /key/ensure"].includes(action)){
+      if(req.method==="POST"){
+        requireFields(b,"encryptedKey","header")
+        const data={userID:uid,type:kind,header:b.header,encryptedKey:b.encryptedKey,createdAt:now*1000}
+        const inserted=await sql("INSERT OR IGNORE INTO entity_keys VALUES(?,?,?,?)",uid,scope,kind,JSON.stringify(data)).run()
+        if(!inserted.meta.changes && action==="POST /key")return fail(409)
+      }
+      const row=await one("SELECT data FROM entity_keys WHERE uid=? AND scope=? AND kind=?",uid,scope,kind)
+      return row?json(JSON.parse(row.data)):fail(404)
+    }
+    const entity=(r:Row)=>({id:r.id,userID:uid,type:r.kind,createdAt:r.created,updatedAt:r.updated,isDeleted:r.data===null,...(r.data?JSON.parse(r.data):{encryptedData:null,header:null})})
+    if(action==="GET /entity/diff"){
+      const limit=Math.min(1000,Math.max(1,Number(q.get("limit")||100)))
+      const list=await rows("SELECT * FROM entities WHERE uid=? AND scope=? AND kind=? AND updated>? ORDER BY updated LIMIT ?",uid,scope,kind,since,limit)
+      return json({diff:list.map(entity),timestamp:list.at(-1)?.updated??since})
+    }
+    if(["POST /entity","PUT /entity","DELETE /entity"].includes(action)){
+      const del=req.method==="DELETE",create=req.method==="POST"
+      if(!del)requireFields(b,"header","encryptedData")
+      const data=del?null:JSON.stringify({header:b.header,encryptedData:b.encryptedData})
+      const id=del?q.get("id"):b.id??(create?crypto.randomUUID():null)
+      if(!id||typeof id!=="string")return fail(400)
+      const op=create?sql("INSERT OR IGNORE INTO entities SELECT ?,?,?,?,?,t,t FROM clock RETURNING *",uid,scope,kind,id,data):
+        sql("UPDATE entities SET data=?,updated=(SELECT t FROM clock) WHERE uid=? AND scope=? AND id=? AND (? OR kind=?) AND (? IS NULL OR updated=?) RETURNING *",data,uid,scope,id,Number(del),kind??null,b.expectedUpdatedAt??null,b.expectedUpdatedAt??null)
+      const [,res]=await DB.batch<Row>([tick(),op])
+      return res.results.length?json(entity(res.results[0])):fail(409)
+    }
+  }
   const album=(r:Row)=>({...JSON.parse(r.data),id:r.id,owner:{id:uid,email:user.email},sharees:[],publicURLs:[],isDeleted:false,updationTime:r.stamp})
   const owned=async(id:number)=>await one("SELECT * FROM albums WHERE uid=? AND id=?",uid,id)??fail(404)
   if(route==="POST /collections"){
@@ -165,7 +197,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     const count=batch?Number(q.get("count")||1):1
     if(!Number.isInteger(count)||count<1||count>50)return fail(400)
     const len=Number(b.contentLength??q.get("contentLength")??0)
-    if(!Number.isSafeInteger(len)||len<0||len>(multi?10737418240:100000000))return fail(413)
+    if(!Number.isSafeInteger(len)||len<0||(!multi&&len>100000000))return fail(413)
     await sql("DELETE FROM tickets WHERE expires<?",now).run()
     const urls=[]
     for(let i=0;i<count;i++){
@@ -174,7 +206,6 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
       if(multi){
         const part=Number(b.partLength??q.get("partLength")),n=Math.ceil(len/part)
         if(!Number.isSafeInteger(part)||part<5242880||part>100000000||!n||n>10000)return fail(400)
-        await sql("INSERT INTO reservations VALUES(?,?)",objectKey,len).run()
         const upload=await MEDIA.createMultipartUpload(objectKey)
         info=JSON.stringify({id:upload.uploadId,part,n,checks:b.partMd5s})
         urls.push({objectKey,partURLs:Array.from({length:n},(_,j)=>url+"?part="+(j+1)),completeURL:url})
@@ -197,12 +228,12 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     const data={file:{...b.file,size:f.size},thumbnail:{...b.thumbnail,size:t.size},metadata:b.metadata,magicMetadata:b.magicMetadata,pubMagicMetadata:b.pubMagicMetadata,info:{fileSize:f.size,thumbSize:t.size}}
     const [,created]=await DB.batch<Row>([tick(),
       sql("INSERT INTO photos(uid,data,original,thumb,bytes) VALUES(?,?,?,?,?) RETURNING id,(SELECT t FROM clock) stamp",uid,JSON.stringify(data),original,thumb,f.size+t.size),
-      sql("INSERT INTO membership(cid,fid,wrapped,stamp) SELECT ?,last_insert_rowid(),?,t FROM clock",cid,wrapped),
+      sql("INSERT INTO membership(cid,fid,wrapped,stamp) SELECT ?,(SELECT id FROM photos WHERE original=? AND uid=?),?,t FROM clock",cid,original,uid,wrapped),
       sql("UPDATE albums SET stamp=(SELECT t FROM clock) WHERE id=?",cid)])
     const {id,stamp}=created.results[0]
     return json({...data,...JSON.parse(wrapped),id,ownerID:uid,collectionID:cid,collectionOwnerID:uid,isDeleted:false,updationTime:stamp})
   }
-  if(route==="POST /collections/add-files" || route==="POST /collections/move-files"){
+  if(route==="POST /collections/restore-files" || route==="POST /collections/add-files" || route==="POST /collections/move-files"){
     const move=p.endsWith("move-files"),cid=move?b.toCollectionID:b.collectionID
     await owned(cid)
     if(move){await owned(b.fromCollectionID);if(cid===b.fromCollectionID)return fail(400)}
@@ -213,6 +244,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     const ops=[]
     for(const x of b.files){
       ops.push(tick(),sql("INSERT OR REPLACE INTO membership SELECT ?,?,?,t,0 FROM clock",cid,x.id,wrap(x)))
+      if(p.endsWith("/restore-files"))ops.push(sql("UPDATE recycle SET restored=1,updated=(SELECT t FROM clock) WHERE uid=? AND fid=?",uid,x.id))
       if(move)ops.push(sql("UPDATE membership SET removed=1,stamp=(SELECT t FROM clock) WHERE cid=? AND fid=?",b.fromCollectionID,x.id))
     }
     ops.push(sql("UPDATE albums SET stamp=(SELECT t FROM clock) WHERE id=?",cid))
@@ -220,7 +252,26 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     await DB.batch(ops)
     return ok()
   }
-  if(route==="GET /trash/v2/diff")return json({diff:[],hasMore:false})
+  if(route==="POST /files/trash"){
+    if(!Array.isArray(b.items)||!b.items.length||b.items.length>250)return fail(400)
+    const ops=[]
+    for(const {fileID,collectionID} of b.items){
+      ops.push(tick(),
+        sql("INSERT OR REPLACE INTO recycle SELECT ?,fid,cid,t,t,0 FROM membership JOIN photos ON fid=photos.id CROSS JOIN clock WHERE uid=? AND fid=? AND cid=? AND removed=0",uid,uid,fileID,collectionID),
+        sql("UPDATE albums SET stamp=(SELECT t FROM clock) WHERE uid=? AND id IN (SELECT cid FROM membership WHERE fid=?) AND EXISTS(SELECT 1 FROM recycle WHERE uid=? AND fid=? AND restored=0)",uid,fileID,uid,fileID),
+        sql("UPDATE membership SET stamp=(SELECT t FROM clock),removed=1 WHERE fid=? AND EXISTS(SELECT 1 FROM recycle WHERE uid=? AND fid=? AND restored=0)",fileID,uid,fileID))
+    }
+    await DB.batch(ops)
+    return ok()
+  }
+  if(route==="GET /trash/v2/diff"){
+    const list=await rows("SELECT r.*,p.data,m.wrapped FROM recycle r JOIN photos p ON r.fid=p.id JOIN membership m ON r.fid=m.fid AND r.cid=m.cid WHERE r.uid=? AND r.updated>? ORDER BY r.updated LIMIT 101",uid,since)
+    return json({hasMore:list.length>100,diff:list.slice(0,100).map(r=>({
+      file:{...JSON.parse(r.data),...JSON.parse(r.wrapped),id:r.fid,ownerID:uid,collectionID:r.cid,collectionOwnerID:uid,isDeleted:false,updationTime:r.updated},
+      isDeleted:false,isRestored:!!r.restored,createdAt:r.created,updatedAt:r.updated,deleteBy:4102444800000000
+    }))})
+  }
+
   const match=route.match(/^GET \/files\/(download|preview|thumbnail)\/(v[23]\/)?(\d+)$/)
   if(match){
     const row=await one("SELECT original,thumb FROM photos WHERE uid=? AND id=?",uid,Number(match[3]))
@@ -273,7 +324,6 @@ async function objects(req:Request,bucket:R2Bucket,db:D1Database,key:string){
   if(req.method!=="PUT"||!size||size>100000000||(ticket.bytes&&size!==ticket.bytes))return fail(400)
   const md5=ticket.md5||req.headers.get("content-md5")
   if(!await db.prepare("DELETE FROM tickets WHERE key=? RETURNING key").bind(key).first())return fail(409)
-  await db.prepare("INSERT INTO reservations VALUES(?,?)").bind(objectKey,size).run()
   const obj=await bucket.put(objectKey,req.body,{onlyIf:{etagDoesNotMatch:"*"},...(md5?{md5:decode(md5).buffer}:{})})
   if(!obj)return fail(409)
   return new Response(null,{headers:{ETag:obj.httpEtag}})

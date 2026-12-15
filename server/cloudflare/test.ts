@@ -62,3 +62,15 @@ assert.equal(await call("GET",(await call("GET",path,session)).url),"ciphertext"
 await call("POST","/users/logout",session)
 await call("GET",path,session,undefined,401)
 console.log("Passed: bootstrap revocation, sealed session, isolation, upload, download, cursor, logout")
+
+assert.equal((await call("GET","/users/details/v2",a.token)).subscription.storage,Number.MAX_SAFE_INTEGER)
+const body={type:"location",encryptedData:"payload",header:"h"}
+const item=await call("POST","/user-entity/entity",a.token,body)
+assert(item.id)
+assert.equal((await call("GET","/user-entity/entity/diff?type=location",b.token)).diff.length,0)
+await call("POST","/files/trash",a.token,{items:[{fileID:photo.id,collectionID:cid}]})
+assert.equal((await call("GET","/trash/v2/diff",a.token)).diff[0].file.id,photo.id)
+assert((await call("GET",diff,a.token)).diff[0].isDeleted)
+await call("POST","/collections/restore-files",a.token,{collectionID:cid,files:[{...wrap,id:photo.id}]})
+assert(!(await call("GET",diff,a.token)).diff[0].isDeleted)
+console.log("Passed: no app quota, entity isolation, trash and restore")
