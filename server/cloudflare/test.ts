@@ -1,5 +1,6 @@
 import {DatabaseSync} from "node:sqlite"
 import {readFileSync} from "node:fs"
+import {createHash} from "node:crypto"
 import assert from "node:assert/strict"
 import nacl from "tweetnacl"
 import {blake2b} from "blakejs"
@@ -13,8 +14,9 @@ function prepare(s:string,...args:any[]){
 }
 const objects=new Map()
 const env={ACCESS_CODE:crypto.randomUUID(),DB:{prepare,batch:(ops:any[])=>ops.map(op=>op.run())},
-  MEDIA:{head:(key:string)=>objects.get(key),get:(key:string)=>objects.get(key),put:async(key:string,body:any)=>{
+  MEDIA:{head:(key:string)=>objects.get(key),get:(key:string)=>objects.get(key),put:async(key:string,body:any,options:any)=>{
     const bytes=await new Response(body).arrayBuffer()
+    if(options?.md5)assert.deepEqual(Buffer.from(options.md5),createHash("md5").update(Buffer.from(bytes)).digest())
     const obj={body:bytes,httpEtag:'"test"',size:bytes.byteLength}
     objects.set(key,obj);return obj
   }}}
@@ -99,3 +101,20 @@ for(const type of ["uncategorized","favorites","folder"]){
 assert.equal((await locker("GET","/collections/v2?sinceTime=0")).collections.length,3)
 assert.equal((await call("GET","/collections/v2",a.token)).collections.length,1)
 console.log("Passed: Locker bootstrap, usage, app separation and three default collections")
+
+assert.deepEqual(await call("POST","/files/data/status-diff",a.token,{lastUpdatedAt:0}),{diff:[]})
+await call("GET","/files/upload-eligibility",a.token)
+const folder=(await call("POST","/collections",a.token,{...wrap,type:"folder",attributes:{version:1,encryptedPath:"box",pathDecryptionNonce:"nonce"}})).collection
+async function mobileUpload(payload:string){
+  const contentMD5=createHash("md5").update(payload).digest("base64")
+  const ticket=await call("POST","/files/upload-url",a.token,{contentLength:payload.length,contentMD5})
+  await call("PUT",ticket.url,"",payload+"x",400)
+  await call("PUT",ticket.url,"",payload)
+  return {objectKey:ticket.objectKey,decryptionHeader:"header",size:payload.length}
+}
+const original=await mobileUpload("encrypted-photo"),thumbnail=await mobileUpload("encrypted-preview")
+const created=await call("POST","/files",a.token,{...wrap,collectionID:folder.id,file:original,thumbnail,metadata:{encryptedData:"box",decryptionHeader:"header"}})
+const pulled=await call("GET","/collections/v2/diff?collectionID="+folder.id+"&sinceTime=0",a.token)
+assert.equal(pulled.diff[0].id,created.id)
+assert.equal(pulled.diff[0].info.fileSize,original.size)
+console.log("Passed: Photos status diff, eligibility, checksum URLs, original and thumbnail upload, file creation and sync")

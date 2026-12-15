@@ -24,9 +24,9 @@ export const onRequest:PagesFunction<Env>=async ({request,env,waitUntil})=>{
   try { r=request.method==="OPTIONS"?new Response(null,{status:204}):await handle(request,env) }
   catch(e){r=e instanceof Response?e:json({error:"Internal error"},{status:500})}
   // Temporarily count only known routes and status, without URLs, headers or IDs.
-  if(waitUntil && Date.now()<1797362354000 && request.headers.has("X-Auth-Token")){
+  if(waitUntil && Date.now()<1797373200000 && (request.headers.has("X-Auth-Token") || new URL(request.url).pathname.startsWith("/object/"))){
     const path=new URL(request.url).pathname
-    const name=["/collections","/collections/v2","/collections/v3","/collections/v2/diff","/users/pq-key","/users/locker-usage","/users/details/v2","/users/session-validity/v2","/remote-store/feature-flags","/trash/v2/diff","/files","/files/meta"].includes(path)?path:"other"
+    const name=["/collections","/collections/v2","/collections/v3","/collections/v2/diff","/users/pq-key","/users/locker-usage","/users/details/v2","/users/session-validity/v2","/remote-store/feature-flags","/trash/v2/diff","/files","/files/meta","/files/upload-eligibility","/files/upload-url","/files/upload-urls","/files/multipart-upload-url","/files/multipart-upload-urls","/files/data/status-diff","/files/update","/billing/subscription","/remote-store","/user-entity/key","/user-entity/entity/diff","/social/diff","/files/info","/files/size"].includes(path)?path:path.startsWith("/object/")?"/object":"other"
     waitUntil(env.DB.prepare("INSERT INTO sync_status VALUES(?,?,1) ON CONFLICT(route,status) DO UPDATE SET n=n+1").bind(request.method+" "+name,r.status).run().catch(()=>{}))
   }
   const out=new Response(r.body,r)
@@ -207,6 +207,8 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     const diff=data.slice(0,100).map(r=>({...JSON.parse(r.data),...JSON.parse(r.wrapped),id:r.id,ownerID:uid,collectionID:cid,collectionOwnerID:uid,updationTime:r.stamp,isDeleted:!!r.removed}))
     return json(single?{file:diff[0]??fail(404)}:{diff,hasMore:data.length>100})
   }
+  // No generated video previews or ML results are stored on this backend.
+  if(route==="POST /files/data/status-diff")return json({diff:[]})
   if(route==="GET /files/upload-eligibility")return ok()
   if(["GET /files/upload-urls","POST /files/upload-url","GET /files/multipart-upload-urls","POST /files/multipart-upload-url"].includes(route)){
     const multi=p.includes("multipart"),batch=req.method==="GET"
@@ -339,8 +341,9 @@ async function objects(req:Request,bucket:R2Bucket,db:D1Database,key:string){
   }
   if(req.method!=="PUT"||!size||size>100000000||(ticket.bytes&&size!==ticket.bytes))return fail(400)
   const md5=ticket.md5||req.headers.get("content-md5")
-  if(!await db.prepare("DELETE FROM tickets WHERE key=? RETURNING key").bind(key).first())return fail(409)
+  // R2 conditional create prevents replacement. Keep the ticket valid for network retries on failure.
   const obj=await bucket.put(objectKey,req.body,{onlyIf:{etagDoesNotMatch:"*"},...(md5?{md5:decode(md5).buffer}:{})})
   if(!obj)return fail(409)
+  await done()
   return new Response(null,{headers:{ETag:obj.httpEtag}})
 }
