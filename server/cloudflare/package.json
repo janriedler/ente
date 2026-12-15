@@ -1,0 +1,12 @@
+{
+  "name": "ente-photos-edge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p public && echo \"Ente Photos API\" > public/index.html"
+  },
+  "dependencies": {
+    "tweetnacl": "1.0.3",
+    "blakejs": "1.2.1"
+  }
+}
