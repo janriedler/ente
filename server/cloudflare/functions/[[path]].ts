@@ -19,10 +19,16 @@ function seal(token:Uint8Array,key:string){
   const nonce=blake2b(new Uint8Array([...pair.publicKey,...pk]),undefined,24)
   return b64(new Uint8Array([...pair.publicKey,...nacl.box(token,nonce,pk,pair.secretKey)]))
 }
-export const onRequest:PagesFunction<Env>=async ({request,env})=>{
+export const onRequest:PagesFunction<Env>=async ({request,env,waitUntil})=>{
   let r:Response
   try { r=request.method==="OPTIONS"?new Response(null,{status:204}):await handle(request,env) }
   catch(e){r=e instanceof Response?e:json({error:"Internal error"},{status:500})}
+  // Temporarily count only known routes and status, without URLs, headers or IDs.
+  if(waitUntil && Date.now()<1797362354000 && request.headers.has("X-Auth-Token")){
+    const path=new URL(request.url).pathname
+    const name=["/collections","/collections/v2","/collections/v3","/collections/v2/diff","/users/pq-key","/users/locker-usage","/users/details/v2","/users/session-validity/v2","/remote-store/feature-flags","/trash/v2/diff","/files","/files/meta"].includes(path)?path:"other"
+    waitUntil(env.DB.prepare("INSERT INTO sync_status VALUES(?,?,1) ON CONFLICT(route,status) DO UPDATE SET n=n+1").bind(request.method+" "+name,r.status).run().catch(()=>{}))
+  }
   const out=new Response(r.body,r)
   out.headers.set("Access-Control-Allow-Origin","*")
   out.headers.set("Access-Control-Allow-Headers",request.headers.get("Access-Control-Request-Headers")||"*")
@@ -48,7 +54,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
   if(p.startsWith("/object/")) return objects(req,MEDIA,DB,p.slice(8))
   if(Number(req.headers.get("Content-Length"))>1000000) return fail(413)
   let b:Row={}
-  if(req.body){
+  if(req.body && !["GET","HEAD"].includes(req.method) && req.headers.get("content-length")!=="0"){
     try{b=await req.json()}catch{return fail(400)}
     if(!b || typeof b!=="object")return fail(400)
   }
@@ -110,6 +116,13 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     if(!(await sql("UPDATE users SET srp=? WHERE id=? AND srp IS NULL",proof.setup,uid).run()).meta.changes)return fail(409)
     return json({setupID:b.setupID,srpM2:proof.answer})
   }
+  const client=(req.headers.get("X-Client-Package")??"").toLowerCase()
+  const app=client.includes("locker")?"locker":"photos"
+  if(route==="GET /users/locker-usage"){
+    const usage=await one("SELECT count(*) n,coalesce(sum(bytes),0) bytes FROM photos WHERE uid=? AND json_extract(data,'$.app')='locker'",uid)
+    const usedStorage=usage!.bytes,usedFileCount=usage!.n,limit=Number.MAX_SAFE_INTEGER
+    return json({isPaid:true,isFamily:false,usedStorage,usedFileCount,userFileCount:usedFileCount,userStorage:usedStorage,fileLimit:limit,remainingFileCount:limit-usedFileCount,storageLimit:limit,remainingStorage:limit-usedStorage})
+  }
   const subscription={id:uid,userID:uid,productID:"free",storage:Number.MAX_SAFE_INTEGER,expiryTime:4102444800000000,paymentProvider:"free",attributes:{},price:"0",period:"year",originalTransactionID:""}
   if(route==="GET /billing/subscription")return json({subscription})
   if(route==="GET /users/details/v2"){
@@ -161,16 +174,16 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     }
   }
   const album=(r:Row)=>({...JSON.parse(r.data),id:r.id,owner:{id:uid,email:user.email},sharees:[],publicURLs:[],isDeleted:false,updationTime:r.stamp})
-  const owned=async(id:number)=>await one("SELECT * FROM albums WHERE uid=? AND id=?",uid,id)??fail(404)
+  const owned=async(id:number)=>await one("SELECT * FROM albums WHERE uid=? AND id=? AND coalesce(json_extract(data,'$.app'),'photos')=?",uid,id,app)??fail(404)
   if(route==="POST /collections"){
     wrap(b)
     if(!["album","folder","favorites","uncategorized"].includes(b.type))return fail(400)
-    const data={name:"",encryptedName:b.encryptedName??"",nameDecryptionNonce:b.nameDecryptionNonce??"",type:b.type,attributes:b.attributes??{},magicMetadata:b.magicMetadata,...JSON.parse(wrap(b))}
+    const data={app,kekEncryptedKey:b.kekEncryptedKey,kekKeyDecryptionNonce:b.kekKeyDecryptionNonce,name:"",encryptedName:b.encryptedName??"",nameDecryptionNonce:b.nameDecryptionNonce??"",type:b.type,attributes:b.attributes??{},magicMetadata:b.magicMetadata,...JSON.parse(wrap(b))}
     const [,created]=await DB.batch<Row>([tick(),sql("INSERT INTO albums(uid,data,stamp) SELECT ?,?,t FROM clock RETURNING *",uid,JSON.stringify(data))])
     return json({collection:album(created.results[0])})
   }
   if(route==="GET /collections"||route==="GET /collections/v2"||route==="GET /collections/v3"){
-    const list=(await rows("SELECT * FROM albums WHERE uid=? AND stamp>? ORDER BY stamp LIMIT ?",uid,since,!route.endsWith("v3")?-1:Math.max(1,Math.min(1000,Number(q.get("limit")||1000))))).map(album)
+    const list=(await rows("SELECT * FROM albums WHERE uid=? AND stamp>? AND coalesce(json_extract(data,'$.app'),'photos')=? ORDER BY stamp"+(route.endsWith("v3")?" LIMIT ?":""),uid,since,app,...(route.endsWith("v3")?[Math.max(1,Math.min(1000,Number(q.get("limit")||1000)))]:[]))).map(album)
     return json(!route.endsWith("v3")?{collections:list}:{owned:list,shared:[]})
   }
   if(/^GET \/collections\/\d+$/.test(route))return json({collection:album(await owned(Number(p.split("/").pop())))})
@@ -225,7 +238,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     if(!original.startsWith(uid+"/")||!thumb.startsWith(uid+"/")||original===thumb)return fail(403)
     const [f,t]=await Promise.all([MEDIA.head(original),MEDIA.head(thumb)])
     if(!f||!t)return fail(400)
-    const data={file:{...b.file,size:f.size},thumbnail:{...b.thumbnail,size:t.size},metadata:b.metadata,magicMetadata:b.magicMetadata,pubMagicMetadata:b.pubMagicMetadata,info:{fileSize:f.size,thumbSize:t.size}}
+    const data={app,file:{...b.file,size:f.size},thumbnail:{...b.thumbnail,size:t.size},metadata:b.metadata,magicMetadata:b.magicMetadata,pubMagicMetadata:b.pubMagicMetadata,info:{fileSize:f.size,thumbSize:t.size}}
     const [,created]=await DB.batch<Row>([tick(),
       sql("INSERT INTO photos(uid,data,original,thumb,bytes) VALUES(?,?,?,?,?) RETURNING id,(SELECT t FROM clock) stamp",uid,JSON.stringify(data),original,thumb,f.size+t.size),
       sql("INSERT INTO membership(cid,fid,wrapped,stamp) SELECT ?,(SELECT id FROM photos WHERE original=? AND uid=?),?,t FROM clock",cid,original,uid,wrapped),
@@ -239,7 +252,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     if(move){await owned(b.fromCollectionID);if(cid===b.fromCollectionID)return fail(400)}
     if(!Array.isArray(b.files)||!b.files.length||b.files.length>250)return fail(400)
     const ids=b.files.map((x:Row)=>x.id)
-    const count=await one("SELECT count(*) n FROM photos WHERE uid=? AND id IN (SELECT value FROM json_each(?))",uid,JSON.stringify(ids))
+    const count=await one("SELECT count(*) n FROM photos WHERE uid=? AND coalesce(json_extract(data,'$.app'),'photos')=? AND id IN (SELECT value FROM json_each(?))",uid,app,JSON.stringify(ids))
     if(count?.n!==ids.length)return fail(403)
     const ops=[]
     for(const x of b.files){
@@ -265,7 +278,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     return ok()
   }
   if(route==="GET /trash/v2/diff"){
-    const list=await rows("SELECT r.*,p.data,m.wrapped FROM recycle r JOIN photos p ON r.fid=p.id JOIN membership m ON r.fid=m.fid AND r.cid=m.cid WHERE r.uid=? AND r.updated>? ORDER BY r.updated LIMIT 101",uid,since)
+    const list=await rows("SELECT r.*,p.data,m.wrapped FROM recycle r JOIN photos p ON r.fid=p.id JOIN membership m ON r.fid=m.fid AND r.cid=m.cid WHERE r.uid=? AND r.updated>? AND coalesce(json_extract(p.data,'$.app'),'photos')=? ORDER BY r.updated LIMIT 101",uid,since,app)
     return json({hasMore:list.length>100,diff:list.slice(0,100).map(r=>({
       file:{...JSON.parse(r.data),...JSON.parse(r.wrapped),id:r.fid,ownerID:uid,collectionID:r.cid,collectionOwnerID:uid,isDeleted:false,updationTime:r.updated},
       isDeleted:false,isRestored:!!r.restored,createdAt:r.created,updatedAt:r.updated,deleteBy:4102444800000000

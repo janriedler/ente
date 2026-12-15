@@ -18,9 +18,9 @@ const env={ACCESS_CODE:crypto.randomUUID(),DB:{prepare,batch:(ops:any[])=>ops.ma
     const obj={body:bytes,httpEtag:'"test"',size:bytes.byteLength}
     objects.set(key,obj);return obj
   }}}
-async function call(method:string,path:string,token="",data?:any,status=200){
+async function call(method:string,path:string,token="",data?:any,status=200,client="io.ente.photos"){
   const body=typeof data==="string"?data:JSON.stringify(data)
-  const request=new Request(new URL(path,"https://example.test"),{method,body,headers:{"X-Auth-Token":token,...(body?{"Content-Length":String(body.length)}:{})}})
+  const request=new Request(new URL(path,"https://example.test"),{method,body,headers:{"X-Client-Package":client,"X-Auth-Token":token,...(body?{"Content-Length":String(body.length)}:{})}})
   const r=await onRequest({request,env} as any) as Response
   assert.equal(r.status,status,method+" "+path+" returned "+r.status)
   return r.headers.get("Content-Type")?.includes("json")?r.json():r.text()
@@ -74,3 +74,16 @@ assert((await call("GET",diff,a.token)).diff[0].isDeleted)
 await call("POST","/collections/restore-files",a.token,{collectionID:cid,files:[{...wrap,id:photo.id}]})
 assert(!(await call("GET",diff,a.token)).diff[0].isDeleted)
 console.log("Passed: no app quota, entity isolation, trash and restore")
+
+const locker=(method:string,path:string,data?:any)=>call(method,path,a.token,data,200,"io.ente.locker")
+assert.equal((await locker("GET","/users/locker-usage")).usedFileCount,0)
+assert.deepEqual((await locker("GET","/collections/v2?sinceTime=0")).collections,[])
+for(const type of ["uncategorized","favorites","folder"]){
+  const payload={...wrap,kekEncryptedKey:"box",kekKeyDecryptionNonce:"nonce",encryptedName:"cipher",nameDecryptionNonce:"nameNonce",type,attributes:{version:0}}
+  const {collection:c}=await locker("POST","/collections",payload)
+  assert.equal(c.kekEncryptedKey,payload.kekEncryptedKey)
+  assert.deepEqual(await locker("GET","/collections/v2/diff?collectionID="+c.id+"&sinceTime=0"),{diff:[],hasMore:false})
+}
+assert.equal((await locker("GET","/collections/v2?sinceTime=0")).collections.length,3)
+assert.equal((await call("GET","/collections/v2",a.token)).collections.length,1)
+console.log("Passed: Locker bootstrap, usage, app separation and three default collections")
