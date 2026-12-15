@@ -1,0 +1,64 @@
+import {DatabaseSync} from "node:sqlite"
+import {readFileSync} from "node:fs"
+import assert from "node:assert/strict"
+import nacl from "tweetnacl"
+import {blake2b} from "blakejs"
+import {onRequest} from "./functions/[[path]].ts"
+const db=new DatabaseSync(":memory:")
+db.exec(readFileSync("schema.sql","utf8"))
+function prepare(s:string,...args:any[]){
+  const st=db.prepare(s)
+  const run=()=>({results:st.all(...args),meta:db.prepare("SELECT changes() changes").get()})
+  return {bind:(...v:any[])=>prepare(s,...v),first:()=>st.get(...args),run,all:run}
+}
+const objects=new Map()
+const env={ACCESS_CODE:crypto.randomUUID(),DB:{prepare,batch:(ops:any[])=>ops.map(op=>op.run())},
+  MEDIA:{head:(key:string)=>objects.get(key),get:(key:string)=>objects.get(key),put:async(key:string,body:any)=>{
+    const bytes=await new Response(body).arrayBuffer()
+    const obj={body:bytes,httpEtag:'"test"',size:bytes.byteLength}
+    objects.set(key,obj);return obj
+  }}}
+async function call(method:string,path:string,token="",data?:any,status=200){
+  const body=typeof data==="string"?data:JSON.stringify(data)
+  const request=new Request(new URL(path,"https://example.test"),{method,body,headers:{"X-Auth-Token":token,...(body?{"Content-Length":String(body.length)}:{})}})
+  const r=await onRequest({request,env} as any) as Response
+  assert.equal(r.status,status,method+" "+path+" returned "+r.status)
+  return r.headers.get("Content-Type")?.includes("json")?r.json():r.text()
+}
+const login=(email:string)=>call("POST","/users/verify-email","",{email,ott:env.ACCESS_CODE})
+const owner="alice@example.test"
+await call("POST","/users/verify-email","",{email:owner,ott:"invalid"},401)
+const first=await login(owner)
+const a=await login(owner),b=await login("bob@example.test")
+const keys=nacl.box.keyPair()
+const attr={publicKey:Buffer.from(keys.publicKey).toString("base64"),encryptedKey:"x",keyDecryptionNonce:"y",encryptedSecretKey:"z",secretKeyDecryptionNonce:"h",kekSalt:"s",memLimit:1,opsLimit:1}
+for(const u of [a,b])await call("PUT","/users/attributes",u.token,{keyAttributes:attr})
+await call("GET","/users/session-validity/v2",first.token,undefined,401)
+const again=await login(owner)
+assert(!again.token)
+const seal=Buffer.from(again.encryptedToken,"base64"),epk=seal.subarray(0,32)
+const nonce=blake2b(Buffer.concat([epk,keys.publicKey]),undefined,24)
+const raw=nacl.box.open(seal.subarray(32),nonce,epk,keys.secretKey)
+assert(raw)
+const session=Buffer.from(raw).toString("base64").replaceAll("+","-").replaceAll("/","_")
+assert((await call("GET","/users/session-validity/v2",session)).hasSetKeys)
+const wrap={encryptedKey:"key",keyDecryptionNonce:"nonce"}
+const {collection}=await call("POST","/collections",a.token,{...wrap,type:"album"})
+const cid=collection.id
+await call("GET","/collections/"+cid,b.token,undefined,404)
+const {urls}=await call("GET","/files/upload-urls?count=2",a.token)
+for(const ticket of urls){
+  await call("PUT",ticket.url,"","ciphertext")
+  await call("PUT",ticket.url,"","replacement",404)
+}
+const part=(i:number)=>({objectKey:urls[i].objectKey,decryptionHeader:"header"})
+const photo=await call("POST","/files",a.token,{...wrap,collectionID:cid,file:part(0),thumbnail:part(1),metadata:{encryptedData:"data",decryptionHeader:"h"}})
+const diff="/collections/v2/diff?collectionID="+cid
+assert.equal((await call("GET",diff,session)).diff[0].id,photo.id)
+assert.equal((await call("GET",diff+"&sinceTime="+photo.updationTime,session)).diff.length,0)
+const path="/files/download/v3/"+photo.id
+await call("GET",path,b.token,undefined,404)
+assert.equal(await call("GET",(await call("GET",path,session)).url),"ciphertext")
+await call("POST","/users/logout",session)
+await call("GET",path,session,undefined,401)
+console.log("Passed: bootstrap revocation, sealed session, isolation, upload, download, cursor, logout")

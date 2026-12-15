@@ -13,3 +13,8 @@ CREATE TABLE IF NOT EXISTS tickets(key TEXT PRIMARY KEY,uid INTEGER REFERENCES u
 CREATE TABLE IF NOT EXISTS settings(uid INTEGER REFERENCES users(id),key TEXT,value TEXT,PRIMARY KEY(uid,key));
 CREATE TABLE IF NOT EXISTS clock(id INTEGER PRIMARY KEY CHECK(id=1),t INTEGER);
 INSERT OR IGNORE INTO clock VALUES(1,0);
+-- Reserve space before issuing upload capabilities, including unclaimed R2 objects.
+CREATE TABLE IF NOT EXISTS reservations(key TEXT PRIMARY KEY,bytes INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS quota BEFORE INSERT ON reservations
+WHEN (SELECT coalesce(sum(bytes),0) FROM reservations)+NEW.bytes>10737418240
+BEGIN SELECT RAISE(ABORT,'quota exceeded'); END;

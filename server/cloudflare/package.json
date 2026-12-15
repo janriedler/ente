@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "mkdir -p public && echo \"Ente Photos API\" > public/index.html"
+    "build": "npm test && mkdir -p public && echo \"Ente Photos API\" > public/index.html",
+    "test": "node --experimental-strip-types test.ts"
   },
   "dependencies": {
     "tweetnacl": "1.0.3",
