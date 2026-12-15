@@ -133,7 +133,7 @@ async function handle(req:Request,{DB,MEDIA,ACCESS_CODE}:Env):Promise<Response>{
     return json({...stats,email:user.email,subscription,storageBonus:0,referralStorageCap:0,profileData:{canDisableEmailMFA:false,isEmailMFAEnabled:true,isTwoFactorEnabled:false,passkeyCount:0}})
   }
   if(route==="GET /users/public-key" && email===user.email)return json({publicKey:attrs.publicKey})
-  if(route==="GET /remote-store/feature-flags")return json({flags:{}})
+  if(route==="GET /remote-store/feature-flags")return json({enableMobMultiPart:true,disableCFWorker:true,serverApiFlag:1})
   if(route==="GET /remote-store")return json(await one("SELECT value FROM settings WHERE uid=? AND key=?",uid,q.get("key"))??fail(404))
   if(route==="POST /remote-store/update"){
     requireFields(b,"key","value")

@@ -118,3 +118,27 @@ const pulled=await call("GET","/collections/v2/diff?collectionID="+folder.id+"&s
 assert.equal(pulled.diff[0].id,created.id)
 assert.equal(pulled.diff[0].info.fileSize,original.size)
 console.log("Passed: Photos status diff, eligibility, checksum URLs, original and thumbnail upload, file creation and sync")
+
+const flags=await call("GET","/remote-store/feature-flags",a.token)
+assert.equal(flags.enableMobMultiPart,true)
+assert.equal(flags.serverApiFlag&1,1)
+const parts:any[]=[]
+Object.assign(env.MEDIA,{
+  createMultipartUpload:async()=>({uploadId:"test"}),
+  resumeMultipartUpload:()=>({
+    uploadPart:async(i:number,body:any)=>{
+      const etag=createHash("md5").update(Buffer.from(await new Response(body).arrayBuffer())).digest("hex")
+      parts.push({partNumber:i,etag})
+      return {etag}
+    },
+    complete:async(sent:any[])=>{assert.deepEqual(sent,parts);return {httpEtag:'"combined"'}}
+  })
+})
+const partLength=20*1024*1024
+const multi=await call("POST","/files/multipart-upload-url",a.token,{contentLength:partLength+1,partLength})
+assert.equal(multi.partURLs.length,2)
+await call("PUT",multi.partURLs[0],"","x".repeat(partLength))
+await call("PUT",multi.partURLs[1],"","y")
+const xml=parts.map(x=>"<Part><PartNumber>"+x.partNumber+"</PartNumber><ETag>"+x.etag+"</ETag></Part>").join("")
+await call("POST",multi.completeURL,"","<CompleteMultipartUpload>"+xml+"</CompleteMultipartUpload>")
+console.log("Passed: direct multipart upload with 20 MiB iOS chunks and completion XML")
